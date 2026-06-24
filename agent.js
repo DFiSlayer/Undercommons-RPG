@@ -18,10 +18,47 @@
 const Anthropic = require('@anthropic-ai/sdk');
 const db = require('./db');
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+// maxRetries enables the SDK's own built-in retry behavior (exponential
+// backoff) for retryable errors like connection resets and rate limits.
+// This alone won't always catch a mid-stream "premature close" since that
+// can surface as a generic fetch error rather than a typed API error, so
+// withRetry() below adds a second, more aggressive layer specifically for
+// that failure mode (common on Render's free tier, especially right after
+// the instance wakes from being idle).
+const anthropic = new Anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY,
+  maxRetries: 2,
+});
 
 const AGENT_NAME = 'Claude';
 const MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
+
+/**
+ * Wraps an Anthropic API call with retry logic for transient network
+ * failures (e.g. ERR_STREAM_PREMATURE_CLOSE) that aren't always caught by
+ * the SDK's own retry handling. Retries up to `maxAttempts` times with a
+ * short delay between attempts; re-throws the last error if all attempts
+ * fail, so callers can still surface a real failure to the user.
+ */
+async function withRetry(fn, maxAttempts = 3, delayMs = 1000) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      const isTransient =
+        err.code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+        err.message?.includes('Premature close') ||
+        err.message?.includes('ECONNRESET') ||
+        err.message?.includes('fetch failed');
+      if (!isTransient || attempt === maxAttempts) throw err;
+      console.warn(`Transient API error (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms:`, err.message);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
 
 // Only the most recent N raw messages are sent verbatim. Anything older is
 // represented only via campaign_state.summary, which the GM itself maintains.
@@ -67,14 +104,16 @@ async function getChatReply(room, messages) {
 ${room.system_prompt ? `Additional context for this room: ${room.system_prompt}\n` : ''}
 Respond only with your next chat message — no name label, no quotation marks.`;
 
-  const response = await anthropic.messages.create({
-    model: MODEL,
-    max_tokens: 600,
-    system: systemPrompt,
-    messages: [
-      { role: 'user', content: `Conversation so far:\n${transcript}\n\nWrite ${AGENT_NAME}'s next message to the group.` },
-    ],
-  });
+  const response = await withRetry(() =>
+    anthropic.messages.create({
+      model: MODEL,
+      max_tokens: 600,
+      system: systemPrompt,
+      messages: [
+        { role: 'user', content: `Conversation so far:\n${transcript}\n\nWrite ${AGENT_NAME}'s next message to the group.` },
+      ],
+    })
+  );
 
   return extractText(response);
 }
@@ -185,14 +224,16 @@ async function getCampaignReply(room, allMessages) {
   const recent = allMessages.slice(-RECENT_MESSAGE_WINDOW);
   const transcript = buildTranscript(recent);
 
-  const response = await anthropic.messages.create({
-    model: MODEL,
-    max_tokens: 300, // backstop for the "3-5 sentences" length rule above -- generous enough for a normal reply, tight enough to cut off true runaway length
-    system: GM_SYSTEM_PROMPT(campaign, characters, room),
-    messages: [
-      { role: 'user', content: `Recent conversation:\n${transcript}\n\nWrite the GM's next message to the party. Keep it short -- 3 to 5 sentences.` },
-    ],
-  });
+  const response = await withRetry(() =>
+    anthropic.messages.create({
+      model: MODEL,
+      max_tokens: 300, // backstop for the "3-5 sentences" length rule above -- generous enough for a normal reply, tight enough to cut off true runaway length
+      system: GM_SYSTEM_PROMPT(campaign, characters, room),
+      messages: [
+        { role: 'user', content: `Recent conversation:\n${transcript}\n\nWrite the GM's next message to the party. Keep it short -- 3 to 5 sentences.` },
+      ],
+    })
+  );
 
   return extractText(response);
 }
@@ -213,17 +254,19 @@ async function maybeSummarize(room, allMessages) {
   const transcript = buildTranscript(olderChunk);
 
   try {
-    const response = await anthropic.messages.create({
-      model: MODEL,
-      max_tokens: 400,
-      system: 'You maintain a running summary of an ongoing tabletop RPG campaign. Given the existing summary and a new chunk of conversation, produce an updated summary (3-6 sentences) that folds in any important new events, decisions, or revelations. Respond with only the updated summary text, nothing else.',
-      messages: [
-        {
-          role: 'user',
-          content: `Existing summary:\n${campaign.summary || '(none yet)'}\n\nNew events to fold in:\n${transcript}\n\nUpdated summary:`,
-        },
-      ],
-    });
+    const response = await withRetry(() =>
+      anthropic.messages.create({
+        model: MODEL,
+        max_tokens: 400,
+        system: 'You maintain a running summary of an ongoing tabletop RPG campaign. Given the existing summary and a new chunk of conversation, produce an updated summary (3-6 sentences) that folds in any important new events, decisions, or revelations. Respond with only the updated summary text, nothing else.',
+        messages: [
+          {
+            role: 'user',
+            content: `Existing summary:\n${campaign.summary || '(none yet)'}\n\nNew events to fold in:\n${transcript}\n\nUpdated summary:`,
+          },
+        ],
+      })
+    );
     const text = extractText(response);
     if (text) {
       db.updateCampaign(room.code, { summary: text });
